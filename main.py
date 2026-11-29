@@ -84,7 +84,7 @@ def get_stock_price(ticker: str):
 
     try:
         headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-        response = requests.get(url, headers=headers, timeout=10, verify=certifi.where())
+        response = requests.get(url, headers=headers, timeout=10, verify=False)
         response.raise_for_status()
         data = response.json()
 
@@ -116,7 +116,7 @@ def get_stock_name(ticker: str):
     url = f"https://iss.moex.com/iss/securities/{ticker}.json?iss.meta=off"
 
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-    response = requests.get(url, headers=headers, timeout=10, verify=certifi.where())
+    response = requests.get(url, headers=headers, timeout=10, verify=False)
     response.raise_for_status()
     data = response.json()
 
@@ -151,7 +151,7 @@ def get_stocks_prices(tickers: str):
                 session.headers.update(headers)
                 url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}.json?iss.meta=off&iss.only=marketdata"
                 # Добавлен verify=certifi.where()
-                response = session.get(url, timeout=5, verify=certifi.where())
+                response = requests.get(url, headers=headers, timeout=10, verify=False)
                 if response.status_code != 200:
                     return ticker, None
                 data = response.json()
