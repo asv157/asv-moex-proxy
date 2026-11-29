@@ -3,6 +3,7 @@ import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fastapi.middleware.cors import CORSMiddleware
 import psycopg
+from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
 from psycopg import sql
 import os
@@ -11,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from fastapi.responses import JSONResponse
 from typing import Optional
+import certifi  # добавьте в начало файла, если ещё нет
 
 load_dotenv()
 
@@ -82,7 +84,7 @@ def get_stock_price(ticker: str):
 
     try:
         headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-        response = requests.get(url, headers=headers, timeout=10)
+        response = requests.get(url, headers=headers, timeout=10, verify=certifi.where())
         response.raise_for_status()
         data = response.json()
 
@@ -114,7 +116,7 @@ def get_stock_name(ticker: str):
     url = f"https://iss.moex.com/iss/securities/{ticker}.json?iss.meta=off"
 
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-    response = requests.get(url, headers=headers, timeout=10)
+    response = requests.get(url, headers=headers, timeout=10, verify=certifi.where())
     response.raise_for_status()
     data = response.json()
 
@@ -148,7 +150,8 @@ def get_stocks_prices(tickers: str):
             with requests.Session() as session:
                 session.headers.update(headers)
                 url = f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}.json?iss.meta=off&iss.only=marketdata"
-                response = session.get(url, timeout=5)
+                # Добавлен verify=certifi.where()
+                response = session.get(url, timeout=5, verify=certifi.where())
                 if response.status_code != 200:
                     return ticker, None
                 data = response.json()
@@ -246,7 +249,7 @@ def safe_execute(cursor, conn, values):
         cursor.executemany(query, values)
         conn.commit()
         return conn, cursor
-    except (psycopg.InterfaceError, psycopg.OperationalError) as e:
+    except (psycopg.InterfaceError, pg_errors.OperationalError) as e:
         print(f"!!! Соединение с базой умерло ({e}), переподключаемся...")
         try:
             conn.close()
