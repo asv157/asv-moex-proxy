@@ -2,8 +2,9 @@ from fastapi import FastAPI, HTTPException, Request
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fastapi.middleware.cors import CORSMiddleware
-import psycopg2
-from psycopg2.extras import RealDictCursor, execute_values
+import psycopg
+from psycopg.rows import dict_row
+from psycopg import sql
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -26,7 +27,7 @@ def get_db_connection():
         raise Exception("DATABASE_URL не настроен")
     for attempt in range(3):
         try:
-            return psycopg2.connect(
+            return psycopg.connect(
                 DATABASE_URL,
                 connect_timeout=10,
                 keepalives=1,
@@ -38,7 +39,6 @@ def get_db_connection():
             if attempt == 2:
                 raise e
             time.sleep(2)
-
 def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -240,24 +240,29 @@ CANDLE_URL = ("https://invest-public-api.tbank.ru/rest/"
 # БЕЗОПАСНАЯ ЗАПИСЬ (переподключение при InterfaceError)
 # ============================================================
 def safe_execute(cursor, conn, values):
-    """Пишет values в candles. При обрыве соединения — переподключается и повторяет."""
-    query = ("INSERT INTO candles (ticker, time, close) VALUES %s "
+    query = ("INSERT INTO candles (ticker, time, close) VALUES (%s, %s, %s) "
              "ON CONFLICT (ticker, time) DO NOTHING")
     try:
-        execute_values(cursor, query, values)
+        cursor.executemany(query, values)
         conn.commit()
         return conn, cursor
-    except psycopg2.InterfaceError:
-        print("!!! Соединение с базой умерло, переподключаемся...")
+    except (psycopg.InterfaceError, psycopg.OperationalError) as e:
+        print(f"!!! Соединение с базой умерло ({e}), переподключаемся...")
         try:
             conn.close()
         except Exception:
             pass
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        execute_values(cursor, query, values)
-        conn.commit()
-        return conn, cursor
+        for attempt in range(3):
+            try:
+                conn = get_db_connection()
+                cursor = conn.cursor()
+                cursor.executemany(query, values)
+                conn.commit()
+                return conn, cursor
+            except Exception as e2:
+                print(f"  Попытка {attempt+1} не удалась: {e2}")
+                time.sleep(2)
+        raise
 
 # ============================================================
 # ОБНОВЛЕНИЕ БАЗЫ СВЕЧЕЙ (PostgreSQL)
@@ -282,67 +287,70 @@ async def update_candles(request: Request):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ошибка подключения к базе: {e}")
 
-    for ticker in tickers:
-        try:
-            figi = resolve_figi(ticker, headers)
-            if not figi:
-                results[ticker] = {"status": "error", "message": "FIGI не найден"}
-                continue
-
-            if days_back:
-                to_date = datetime.now(timezone.utc)
-                from_date = to_date - timedelta(days=days_back)
-            else:
-                cursor.execute("SELECT MAX(time) FROM candles WHERE ticker = %s", (ticker,))
-                last_time = cursor.fetchone()[0]
-                if last_time:
-                    from_date = (datetime.fromisoformat(last_time.replace('Z', '+00:00'))
-                                 + timedelta(minutes=5))
-                else:
-                    from_date = datetime.now(timezone.utc) - timedelta(days=365)
-                to_date = datetime.now(timezone.utc)
-
-            new_candles = 0
-            cur = from_date
-
-            while cur < to_date:
-                nxt = min(cur + timedelta(days=7), to_date)
-                payload = {
-                    "figi": figi,
-                    "from": cur.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "to": nxt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "interval": "CANDLE_INTERVAL_5_MIN",
-                    "limit": 1000,
-                }
-                try:
-                    candle_resp = requests.post(
-                        CANDLE_URL, headers=headers, json=payload,
-                        timeout=60, verify=False
-                    )
-                    candles = candle_resp.json().get("candles", [])
-                    print(f"[{ticker}] {cur.date()} — {nxt.date()}: получено {len(candles)} свечей")
-
-                    if candles:
-                        values = [(ticker, c["time"], parse_price(c.get("close"))) for c in candles]
-                        conn, cursor = safe_execute(cursor, conn, values)
-                        new_candles += len(values)
-                except Exception as e:
-                    print(f"[{ticker}] ОШИБКА на {cur.date()}: {e}")
-                    results[ticker] = {"status": "error", "message": f"Ошибка записи: {str(e)}"}
-                    break
-                cur = nxt
-
-            if ticker not in results:
-                results[ticker] = {"status": "ok", "new_candles": new_candles}
-
-        except Exception as e:
-            results[ticker] = {"status": "error", "message": str(e)}
-
     try:
-        cursor.close()
-        conn.close()
-    except Exception:
-        pass
+        for ticker in tickers:
+            try:
+                figi = resolve_figi(ticker, headers)
+                if not figi:
+                    results[ticker] = {"status": "error", "message": "FIGI не найден"}
+                    continue
+
+                if days_back:
+                    to_date = datetime.now(timezone.utc)
+                    from_date = to_date - timedelta(days=days_back)
+                else:
+                    cursor.execute("SELECT MAX(time) FROM candles WHERE ticker = %s", (ticker,))
+                    last_time = cursor.fetchone()[0]
+                    if last_time:
+                        from_date = (datetime.fromisoformat(last_time.replace('Z', '+00:00'))
+                                     + timedelta(minutes=5))
+                    else:
+                        from_date = datetime.now(timezone.utc) - timedelta(days=365)
+                    to_date = datetime.now(timezone.utc)
+
+                new_candles = 0
+                cur = from_date
+
+                while cur < to_date:
+                    nxt = min(cur + timedelta(days=7), to_date)
+                    payload = {
+                        "figi": figi,
+                        "from": cur.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "to": nxt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "interval": "CANDLE_INTERVAL_5_MIN",
+                        "limit": 1000,
+                    }
+                    try:
+                        candle_resp = requests.post(
+                            CANDLE_URL, headers=headers, json=payload,
+                            timeout=60, verify=False
+                        )
+                        candles = candle_resp.json().get("candles", [])
+                        print(f"[{ticker}] {cur.date()} — {nxt.date()}: получено {len(candles)} свечей")
+
+                        if candles:
+                            values = [(ticker, c["time"], parse_price(c.get("close"))) for c in candles]
+                            conn, cursor = safe_execute(cursor, conn, values)
+                            new_candles += len(values)
+                    except Exception as e:
+                        print(f"[{ticker}] ОШИБКА на {cur.date()}: {e}")
+                        results[ticker] = {"status": "error", "message": f"Ошибка записи: {str(e)}"}
+                        break
+                    cur = nxt
+
+                if ticker not in results:
+                    results[ticker] = {"status": "ok", "new_candles": new_candles}
+
+            except Exception as e:
+                results[ticker] = {"status": "error", "message": str(e)}
+
+    finally:
+        try:
+            cursor.close()
+            conn.close()
+        except Exception:
+            pass
+
     return {"updated": results}
 
 # ============================================================
@@ -354,7 +362,7 @@ def get_candles(ticker: str, days: int = 120, interval: str = "5m"):
     from_date = datetime.now(timezone.utc) - timedelta(days=days)
 
     conn = get_db_connection()
-    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    cursor = conn.cursor(row_factory=dict_row)
     cursor.execute(
         "SELECT time, close FROM candles WHERE ticker = %s AND time >= %s ORDER BY time",
         (ticker, from_date.isoformat().replace('+00:00', 'Z'))
@@ -367,12 +375,10 @@ def get_candles(ticker: str, days: int = 120, interval: str = "5m"):
         raise HTTPException(status_code=404, detail=f"Нет данных для {ticker}")
 
     if interval == "1h":
-        # Ресемплинг 5-минуток в часы: берём последнюю close в каждом часе
         hourly = {}
         for r in rows:
-            # time в формате "2026-11-13T10:05:00Z" — берём часть до минут
-            hour_key = r["time"][:13] + ":00:00Z"   # "2026-11-13T10:00:00Z"
-            hourly[hour_key] = r["close"]           # последняя в часе перезапишет
+            hour_key = r["time"][:13] + ":00:00Z"
+            hourly[hour_key] = r["close"]
         candles = [{"time": k, "close": v} for k, v in sorted(hourly.items())]
     else:
         candles = [{"time": r["time"], "close": r["close"]} for r in rows]
