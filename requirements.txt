@@ -3,3 +3,4 @@ uvicorn
 requests
 psycopg[binary]
 python-dotenv
+certifi
